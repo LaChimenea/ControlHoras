@@ -1386,7 +1386,7 @@ async function renderResumen() {
     const aPagar = usaArrastre ? Math.max(0, netoFinal) : neto; // lo que se paga realmente
     const saldoSigue = usaArrastre && netoFinal < 0;            // pasa al mes siguiente
 
-    totalAPagar += aPagar;
+    totalAPagar += round2(aPagar);
     const absMin = Math.abs(t.minutos);
     const h = Math.floor(absMin / 60);
     const mi = absMin % 60;
@@ -1493,7 +1493,7 @@ async function renderResumen() {
       justify-content:center;gap:8px;transition:all .2s;
     `;
     btnExport.innerHTML = '📋 Copiar resumen para Excel';
-    btnExport.onclick = () => exportarResumen(mes, delMes);
+    btnExport.onclick = () => exportarResumen(mes);
     container.appendChild(btnExport);
 
     // Botón Excel detallado — solo admin
@@ -1510,62 +1510,85 @@ async function renderResumen() {
   }
 }
 
+// ── CÁLCULO FINAL DEL MES (igual que la pantalla del Resumen) ─────────────
+async function calcularResumenFinal(mes) {
+  const arr = await loadRegistros();
+  const ajustes = await loadAjustes();
+  if (ajustes === null) throw new Error('No se pudieron leer los ajustes de nómina');
+  const delMes = dedupRegistros(arr).filter(r => r.fecha.startsWith(mes));
+  const usaArrastre = mes >= ARRASTRE_DESDE;
+  const arrastres = calcArrastres(mes, arr, ajustes);
+  const ajusteMes = ajustes[mes] || {};
+  const filas = [];
+  EMPLEADAS.forEach(emp => {
+    let minPos = 0, minNeg = 0, consumo = 0;
+    delMes.forEach(reg => {
+      const d = reg.empleadas && reg.empleadas[emp.id];
+      if (!d) return;
+      if (d.totalMin > 0) minPos += d.totalMin;
+      if (d.totalMin < 0) minNeg += Math.abs(d.totalMin);
+      consumo += d.consumoEur || 0;
+    });
+    const precio  = emp.encargada ? PRECIO_ENC : PRECIO_REST;
+    const acuerdo = ACUERDOS[emp.id] || 0;
+    const arrastre = arrastres[emp.id] || 0;
+    const nomina  = ajusteMes[emp.id] ? (ajusteMes[emp.id].importe || AJUSTE_NOMINA) : 0;
+    if (acuerdo === 0 && minPos === 0 && minNeg === 0 && consumo === 0 && arrastre === 0 && nomina === 0) return;
+    const porHoras  = ((minPos - minNeg) / 60) * precio;
+    const neto      = acuerdo + porHoras - consumo - nomina;
+    const netoFinal = usaArrastre ? round2(neto + arrastre) : neto;
+    const aPagar    = round2(usaArrastre ? Math.max(0, netoFinal) : neto);
+    filas.push({
+      emp, minPos, minNeg, consumo, acuerdo, precio, nomina,
+      porHoras: round2(porHoras),
+      arrastre: usaArrastre ? arrastre : 0,
+      aPagar,
+      pasaAlSiguiente: usaArrastre && netoFinal < 0 ? round2(netoFinal) : 0
+    });
+  });
+  const total = round2(filas.reduce((t, f) => t + f.aPagar, 0));
+  return { filas, total };
+}
+
 // ── EXPORTAR RESUMEN ──────────────────────────────────────────────────────
-async function exportarResumen(mes, registros) {
+async function exportarResumen(mes) {
   const [y, m] = mes.split('-');
   const label = new Date(y, m-1).toLocaleString('es-ES', {month:'long', year:'numeric'});
 
-  // Calcular totales por empleada
-  const totales = {};
-  EMPLEADAS.forEach(emp => { totales[emp.id] = { minPos: 0, minNeg: 0, consumoEur: 0 }; });
-  registros.forEach(reg => {
-    EMPLEADAS.forEach(emp => {
-      const d = reg.empleadas[emp.id];
-      if (!d) return;
-      if (d.totalMin > 0) totales[emp.id].minPos += d.totalMin;
-      if (d.totalMin < 0) totales[emp.id].minNeg += Math.abs(d.totalMin);
-      totales[emp.id].consumoEur += d.consumoEur || 0;
-    });
-  });
+  let res;
+  try { res = await calcularResumenFinal(mes); }
+  catch (e) {
+    console.error(e);
+    showToast('⚠ No se pudo calcular el resumen. Recarga e inténtalo de nuevo');
+    return;
+  }
 
-  // Construir texto
+  const fmtH = (min) => {
+    if (min === 0) return '—';
+    const h = Math.floor(min/60), mi = min % 60;
+    return `${h}h${mi>0?mi+'m':''}`;
+  };
+  const eur = n => n.toFixed(2);
+
   let texto = `📊 RESUMEN HORAS EXTRAS — ${label.toUpperCase()}\n`;
-  texto += `${'─'.repeat(48)}\n`;
-  texto += `${'EMPLEADA'.padEnd(14)} ${'H+'.padStart(6)} ${'H-'.padStart(6)} ${'CONSUMO'.padStart(9)} ${'TOTAL'.padStart(10)}\n`;
-  texto += `${'─'.repeat(48)}\n`;
-
-  let grandTotal = 0;
-  EMPLEADAS.forEach(emp => {
-    const t = totales[emp.id];
-    const precio = emp.encargada ? PRECIO_ENC : PRECIO_REST;
-    const acuerdo = ACUERDOS[emp.id] || 0;
-    const hPos = t.minPos / 60;
-    const hNeg = t.minNeg / 60;
-    const porHoras = (hPos - hNeg) * precio;
-    const neto = acuerdo + porHoras - t.consumoEur;
-    if (acuerdo === 0 && t.minPos === 0 && t.minNeg === 0 && t.consumoEur === 0) return;
-
-    grandTotal += neto;
-    const fmtH = (min) => {
-      if (min === 0) return '—';
-      const abs = Math.abs(min);
-      const h = Math.floor(abs/60), m = abs%60;
-      return `${h}h${m>0?m+'m':''}`;
-    };
-    const consumoStr = t.consumoEur > 0 ? `-${t.consumoEur.toFixed(2)}€` : '—';
-    texto += `${emp.name.padEnd(14)} ${fmtH(t.minPos).padStart(6)} ${fmtH(t.minNeg).padStart(6)} ${consumoStr.padStart(9)} ${neto.toFixed(2).padStart(9)}€\n`;
-    if (acuerdo) texto += `${''.padEnd(14)} ${'Ac.fijo: '+acuerdo+'€'.padStart(8)}\n`;
+  texto += `${'─'.repeat(70)}\n`;
+  texto += `${'EMPLEADA'.padEnd(14)} ${'H+'.padStart(6)} ${'H-'.padStart(6)} ${'CONSUMO'.padStart(9)} ${'NÓMINA'.padStart(8)} ${'ARRASTRE'.padStart(9)} ${'A PAGAR'.padStart(9)}\n`;
+  texto += `${'─'.repeat(70)}\n`;
+  res.filas.forEach(f => {
+    const consumoStr = f.consumo > 0 ? `-${eur(f.consumo)}€` : '—';
+    const nominaStr  = f.nomina > 0 ? `-${eur(f.nomina)}€` : '—';
+    const arrStr     = f.arrastre < 0 ? `-${eur(Math.abs(f.arrastre))}€` : '—';
+    texto += `${f.emp.name.padEnd(14)} ${fmtH(f.minPos).padStart(6)} ${fmtH(f.minNeg).padStart(6)} ${consumoStr.padStart(9)} ${nominaStr.padStart(8)} ${arrStr.padStart(9)} ${(eur(f.aPagar)+'€').padStart(9)}\n`;
+    if (f.acuerdo) texto += `${''.padEnd(14)} Ac.fijo: ${f.acuerdo}€\n`;
+    if (f.pasaAlSiguiente < 0) texto += `${''.padEnd(14)} Pasa al mes siguiente: ${eur(f.pasaAlSiguiente)}€\n`;
   });
+  texto += `${'─'.repeat(70)}\n`;
+  texto += `${'TOTAL A PAGAR'.padEnd(55)} ${(eur(res.total)+'€').padStart(9)}\n`;
 
-  texto += `${'─'.repeat(48)}\n`;
-  texto += `${'TOTAL A PAGAR'.padEnd(38)} ${grandTotal.toFixed(2).padStart(9)}€\n`;
-
-  // Copiar al portapapeles
   try {
     await navigator.clipboard.writeText(texto);
     showToast('✓ Resumen copiado — pégalo en el chat con Claude');
   } catch {
-    // Fallback: mostrar en alerta
     prompt('Copia este resumen:', texto);
   }
 }
@@ -1618,46 +1641,35 @@ async function exportarExcelDetallado(mes, registros) {
     });
   });
 
-  // ── Hoja 2: Resumen por empleada ──────────────────────────────────────
+  // ── Hoja 2: Resumen por empleada (importe final igual que la pantalla) ──
+  let resFinal;
+  try { resFinal = await calcularResumenFinal(mes); }
+  catch (e) {
+    console.error(e);
+    showToast('⚠ No se pudo calcular el resumen. Recarga e inténtalo de nuevo');
+    return;
+  }
   const resumenRows = [
-    ['EMPLEADA','H+ TOTAL (min)','H+ TOTAL','H- TOTAL (min)','H- TOTAL','CONSUMO €','PRECIO/H','ACUERDO FIJO','POR HORAS','NETO €']
+    ['EMPLEADA','H+ TOTAL (min)','H+ TOTAL','H- TOTAL (min)','H- TOTAL','CONSUMO €','PRECIO/H','ACUERDO FIJO','POR HORAS','NÓMINA 3H €','ARRASTRE €','A PAGAR €','PASA AL MES SIGUIENTE €']
   ];
-
-  const totales = {};
-  EMPLEADAS.forEach(emp => { totales[emp.id] = { minPos:0, minNeg:0, consumoEur:0 }; });
-  registros.forEach(reg => {
-    EMPLEADAS.forEach(emp => {
-      const d = reg.empleadas[emp.id];
-      if (!d) return;
-      if (d.totalMin > 0) totales[emp.id].minPos += d.totalMin;
-      if (d.totalMin < 0) totales[emp.id].minNeg += Math.abs(d.totalMin);
-      totales[emp.id].consumoEur += d.consumoEur || 0;
-    });
-  });
-
-  let grandTotal = 0;
-  EMPLEADAS.forEach(emp => {
-    const t = totales[emp.id];
-    const precio = emp.encargada ? PRECIO_ENC : PRECIO_REST;
-    const acuerdo = ACUERDOS[emp.id] || 0;
-    if (acuerdo === 0 && t.minPos === 0 && t.minNeg === 0 && t.consumoEur === 0) return;
-    const porHoras = parseFloat((((t.minPos - t.minNeg) / 60) * precio).toFixed(2));
-    const neto = parseFloat((acuerdo + porHoras - t.consumoEur).toFixed(2));
-    grandTotal += neto;
+  resFinal.filas.forEach(f => {
     resumenRows.push([
-      emp.name,
-      t.minPos,
-      parseFloat((t.minPos/60).toFixed(4)),
-      t.minNeg,
-      parseFloat((t.minNeg/60).toFixed(4)),
-      t.consumoEur,
-      precio,
-      acuerdo,
-      porHoras,
-      neto
+      f.emp.name,
+      f.minPos,
+      parseFloat((f.minPos/60).toFixed(4)),
+      f.minNeg,
+      parseFloat((f.minNeg/60).toFixed(4)),
+      f.consumo,
+      f.precio,
+      f.acuerdo,
+      f.porHoras,
+      -f.nomina,
+      f.arrastre,
+      f.aPagar,
+      f.pasaAlSiguiente
     ]);
   });
-  resumenRows.push(['', '', '', '', '', '', '', 'TOTAL A PAGAR', '', parseFloat(grandTotal.toFixed(2))]);
+  resumenRows.push(['', '', '', '', '', '', '', '', '', '', 'TOTAL A PAGAR', resFinal.total, '']);
 
   // ── Construir workbook ─────────────────────────────────────────────────
   const wb = XLSX.utils.book_new();
@@ -1672,7 +1684,7 @@ async function exportarExcelDetallado(mes, registros) {
   // Hoja resumen
   const wsResumen = XLSX.utils.aoa_to_sheet(resumenRows);
   wsResumen['!cols'] = [
-    {wch:14},{wch:14},{wch:11},{wch:14},{wch:11},{wch:10},{wch:9},{wch:13},{wch:11},{wch:10}
+    {wch:14},{wch:14},{wch:11},{wch:14},{wch:11},{wch:10},{wch:9},{wch:13},{wch:11},{wch:12},{wch:12},{wch:12},{wch:14}
   ];
   XLSX.utils.book_append_sheet(wb, wsResumen, 'Resumen mensual');
 
