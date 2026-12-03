@@ -1201,25 +1201,140 @@ function mostrarDetalleEmpleada(emp, mes, registros) {
   document.body.appendChild(overlay);
 }
 
+// ── ARRASTRE DE NEGATIVOS Y PAGOS ─────────────────────────────────────────
+// Primer mes a partir del cual los saldos negativos pasan al mes siguiente.
+const ARRASTRE_DESDE = '2026-11';
+// Importe que se descuenta por las 3 h extra ya pagadas en nómina (igual para todas)
+const AJUSTE_NOMINA = 30;
+
+const round2 = n => Math.round(n * 100) / 100;
+
+function dedupRegistros(arr) {
+  const seen = new Set();
+  return arr.filter(r => {
+    if (seen.has(r.id)) return false;
+    seen.add(r.id);
+    return true;
+  });
+}
+
+// Importe del mes de una empleada (acuerdo + horas − consumo), sin arrastre
+function netoMes(emp, regsMes, ajusteMes) {
+  let min = 0, consumo = 0;
+  regsMes.forEach(reg => {
+    const d = reg.empleadas && reg.empleadas[emp.id];
+    if (d) { min += d.totalMin || 0; consumo += d.consumoEur || 0; }
+  });
+  const precio = emp.encargada ? PRECIO_ENC : PRECIO_REST;
+  const nomina = ajusteMes && ajusteMes[emp.id] ? (ajusteMes[emp.id].importe || AJUSTE_NOMINA) : 0;
+  return (ACUERDOS[emp.id] || 0) + (min / 60) * precio - consumo - nomina;
+}
+
+// Saldo negativo que llega a `mes` desde los meses anteriores (solo arrastran negativos)
+function calcArrastres(mes, arr, ajustes) {
+  const res = {};
+  EMPLEADAS.forEach(e => { res[e.id] = 0; });
+  if (mes <= ARRASTRE_DESDE) return res;
+  const porMes = {};
+  dedupRegistros(arr).forEach(r => {
+    const m = r.fecha.slice(0, 7);
+    if (m >= ARRASTRE_DESDE && m < mes) {
+      if (!porMes[m]) porMes[m] = [];
+      porMes[m].push(r);
+    }
+  });
+  Object.keys(porMes).sort().forEach(m => {
+    EMPLEADAS.forEach(emp => {
+      const n = round2(netoMes(emp, porMes[m], ajustes && ajustes[m]) + res[emp.id]);
+      res[emp.id] = n < 0 ? n : 0;
+    });
+  });
+  return res;
+}
+
+// Pagos marcados del mes. Devuelve null si no se pudo leer (para no mostrar datos falsos)
+async function loadPagos(mes) {
+  try {
+    const r = await fetch(`${DB_URL}/control_horas/pagos/${mes}.json?auth=${DB_KEY}`);
+    if (!r.ok) return null;
+    return (await r.json()) || {};
+  } catch (e) {
+    console.error('Error cargando pagos:', e);
+    return null;
+  }
+}
+
+// Ajustes de nómina de todos los meses. Devuelve null si no se pudo leer
+async function loadAjustes() {
+  try {
+    const r = await fetch(`${DB_URL}/control_horas/ajustes.json?auth=${DB_KEY}`);
+    if (!r.ok) return null;
+    return (await r.json()) || {};
+  } catch (e) {
+    console.error('Error cargando ajustes:', e);
+    return null;
+  }
+}
+
+async function toggleAjusteNomina(mes, emp, marcar) {
+  const url = `${DB_URL}/control_horas/ajustes/${mes}/${emp.id}.json?auth=${DB_KEY}`;
+  const opts = marcar
+    ? { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ importe: AJUSTE_NOMINA, fecha: new Date().toISOString() }) }
+    : { method: 'DELETE' };
+  try {
+    const res = await fetch(url, opts);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showToast(marcar ? `✓ ${emp.name}: −${AJUSTE_NOMINA}€ por 3h de nómina` : `${emp.name}: ajuste de nómina quitado`);
+  } catch (e) {
+    console.error(e);
+    showToast('⚠ No se pudo guardar el ajuste. Inténtalo de nuevo');
+  }
+  renderResumen();
+}
+
+async function setPago(mes, empId, importe, marcar) {
+  const url = `${DB_URL}/control_horas/pagos/${mes}/${empId}.json?auth=${DB_KEY}`;
+  const opts = marcar
+    ? { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ importe: round2(importe), fecha: new Date().toISOString() }) }
+    : { method: 'DELETE' };
+  const res = await fetch(url, opts);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+}
+
+async function togglePago(mes, emp, importe, marcar) {
+  if (!marcar && !confirm(`¿Quitar la marca de pagado a ${emp.name}?`)) return;
+  try {
+    await setPago(mes, emp.id, importe, marcar);
+    showToast(marcar ? `✓ ${emp.name} marcada como pagada` : `${emp.name}: marca de pago quitada`);
+  } catch (e) {
+    console.error(e);
+    showToast('⚠ No se pudo guardar el pago. Inténtalo de nuevo');
+  }
+  renderResumen();
+}
+
 // ── RESUMEN MENSUAL ───────────────────────────────────────────────────────
 async function renderResumen() {
   const mes = document.getElementById('mes-selector').value;
   if (!mes) return;
   const arr = await loadRegistros();
   // Deduplicar por id por si hubiera entradas duplicadas
-  const seen = new Set();
-  const delMes = arr.filter(r => {
-    if (!r.fecha.startsWith(mes)) return false;
-    if (seen.has(r.id)) return false;
-    seen.add(r.id);
-    return true;
-  });
+  const delMes = dedupRegistros(arr).filter(r => r.fecha.startsWith(mes));
   const container = document.getElementById('resumen-content');
 
   if (!delMes.length) {
     container.innerHTML = '<div class="empty-state"><div class="empty-icon">📊</div>Sin datos para este mes</div>';
     return;
   }
+
+  const isAdmin    = currentUser?.role === 'admin';
+  const usaArrastre = mes >= ARRASTRE_DESDE;
+  const ajustes    = await loadAjustes();           // null si falló la lectura
+  const arrastres  = calcArrastres(mes, arr, ajustes);
+  const ajusteMes  = (ajustes && ajustes[mes]) || {};
+  const pagos      = isAdmin ? await loadPagos(mes) : null;
 
   // Aggregate per empleada
   const totales = {};
@@ -1242,7 +1357,19 @@ async function renderResumen() {
   title.textContent = label;
   container.appendChild(title);
 
-  let totalAPagar = 0;
+  if (isAdmin && (pagos === null || ajustes === null)) {
+    const aviso = document.createElement('div');
+    aviso.style.cssText = 'font-size:12px;color:var(--red);margin-bottom:10px;font-weight:700';
+    aviso.textContent = ajustes === null
+      ? '⚠ No se pudieron cargar los ajustes de nómina: los importes pueden estar mal. Recarga la página antes de pagar.'
+      : '⚠ No se pudo cargar el estado de pagos. Recarga la página para verlo.';
+    container.appendChild(aviso);
+  }
+
+  const fmtEur = n => n.toFixed(2);
+  const ajusteMe_ = emp => (ajusteMes[emp.id] ? (ajusteMes[emp.id].importe || AJUSTE_NOMINA) : 0);
+  let totalAPagar = 0, totalPagado = 0, totalPendiente = 0;
+
   EMPLEADAS.forEach(emp => {
     const t = totales[emp.id];
     const precio = emp.encargada ? PRECIO_ENC : PRECIO_REST;
@@ -1251,42 +1378,85 @@ async function renderResumen() {
     // Horas positivas suman, negativas restan — siempre se calculan
     const porHoras = horas * precio;
     const descuento = t.consumoEur;
-    const neto = acuerdo + porHoras - descuento;
-    if (acuerdo === 0 && t.minutos === 0 && descuento === 0) return;
+    const arrastre = arrastres[emp.id] || 0;
+    const nomina = ajusteMe_(emp);
+    if (acuerdo === 0 && t.minutos === 0 && descuento === 0 && arrastre === 0 && nomina === 0) return;
 
-    totalAPagar += neto;
+    const neto = acuerdo + porHoras - descuento - nomina;      // importe del mes
+    const netoFinal = usaArrastre ? round2(neto + arrastre) : neto;
+    const aPagar = usaArrastre ? Math.max(0, netoFinal) : neto; // lo que se paga realmente
+    const saldoSigue = usaArrastre && netoFinal < 0;            // pasa al mes siguiente
+
+    totalAPagar += aPagar;
     const absMin = Math.abs(t.minutos);
     const h = Math.floor(absMin / 60);
     const mi = absMin % 60;
     const signStr = t.minutos > 0 ? '+' : t.minutos < 0 ? '−' : '';
     const horasStr = t.minutos !== 0 ? `${signStr}${h}h${mi > 0 ? mi+'m' : ''}` : '—';
-    const fmtEur = n => n.toFixed(2);
 
-    const cls = neto > 0 ? 'pos' : neto < 0 ? 'neg' : 'zero';
+    const cls = netoFinal > 0 ? 'pos' : netoFinal < 0 ? 'neg' : 'zero';
     const porHorasStr = porHoras !== 0
       ? `${porHoras > 0 ? '+' : ''}${fmtEur(porHoras)}€ por horas`
       : '';
 
     const row = document.createElement('div');
     row.className = 'resumen-row' + (emp.encargada ? ' encargada' : '');
-    if (currentUser?.role === 'admin') {
+    if (isAdmin) {
       row.style.cursor = 'pointer';
       row.title = 'Ver detalle';
       row.onclick = () => mostrarDetalleEmpleada(emp, mes, delMes);
     }
     row.innerHTML = `
       <div>
-        <div class="resumen-name">${emp.name}${currentUser?.role==='admin' ? ' <span style="font-size:10px;color:var(--muted)">▶</span>' : ''}</div>
+        <div class="resumen-name">${emp.name}${isAdmin ? ' <span style="font-size:10px;color:var(--muted)">▶</span>' : ''}</div>
         <div class="resumen-horas">${horasStr} · ${fmtEur(precio)}€/h</div>
         ${acuerdo ? `<div class="resumen-acuerdo">Acuerdo fijo: ${acuerdo}€</div>` : ''}
         ${porHoras < 0 ? `<div style="font-size:11px;color:var(--red)">Descuento horas: ${fmtEur(porHoras)}€</div>` : ''}
         ${descuento ? `<div class="resumen-consumo">Consumo: −${fmtEur(descuento)}€</div>` : ''}
+        ${nomina ? `<div class="resumen-consumo">3h pagadas en nómina: −${fmtEur(nomina)}€</div>` : ''}
+        ${usaArrastre && arrastre < 0 ? `<div class="resumen-consumo">Arrastre mes anterior: −${fmtEur(Math.abs(arrastre))}€</div>` : ''}
       </div>
       <div class="resumen-right">
-        <div class="resumen-total ${cls}">${fmtEur(neto)}€</div>
+        <div class="resumen-total ${cls}">${fmtEur(usaArrastre ? netoFinal : neto)}€</div>
         ${porHoras > 0 ? `<div style="font-size:11px;color:var(--muted)">${porHorasStr}</div>` : ''}
+        ${saldoSigue ? `<div style="font-size:11px;color:var(--red);font-weight:700">Pasa al mes siguiente</div>` : ''}
       </div>
     `;
+
+    // Botón 3h nómina (solo admin; solo si se pudieron leer los ajustes)
+    if (isAdmin && ajustes !== null) {
+      const right0 = row.querySelector('.resumen-right');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = nomina ? '✓ −3h nómina (quitar)' : `−3h nómina (−${AJUSTE_NOMINA}€)`;
+      b.style.cssText = 'margin-top:6px;padding:4px 9px;font-size:11px;font-weight:800;border-radius:8px;font-family:inherit;cursor:pointer;display:block;margin-left:auto;'
+        + (nomina ? 'border:1.5px solid var(--red);background:transparent;color:var(--red)'
+                  : 'border:1px solid var(--border);background:transparent;color:var(--muted)');
+      b.onclick = ev => { ev.stopPropagation(); toggleAjusteNomina(mes, emp, !nomina); };
+      right0.appendChild(b);
+    }
+
+    // Estado de pago (solo admin, solo si hay algo que pagar)
+    if (isAdmin && pagos !== null && aPagar > 0.004) {
+      const pago = pagos[emp.id];
+      const right = row.querySelector('.resumen-right');
+      const box = document.createElement('div');
+      box.style.cssText = 'margin-top:6px;text-align:right';
+      if (pago) {
+        totalPagado += pago.importe || 0;
+        const fecha = pago.fecha ? new Date(pago.fecha).toLocaleDateString('es-ES') : '';
+        const cambio = Math.abs((pago.importe || 0) - aPagar) > 0.005;
+        box.innerHTML = `<div style="font-size:12px;color:var(--green);font-weight:800">✓ Pagado ${fecha}</div>`
+          + (cambio ? `<div style="font-size:11px;color:var(--red);font-weight:700">⚠ Cambió tras el pago: pagado ${fmtEur(pago.importe || 0)}€, ahora ${fmtEur(aPagar)}€</div>` : '')
+          + `<button type="button" style="margin-top:4px;padding:3px 8px;font-size:11px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--muted);font-family:inherit;cursor:pointer">Deshacer</button>`;
+        box.querySelector('button').onclick = ev => { ev.stopPropagation(); togglePago(mes, emp, aPagar, false); };
+      } else {
+        totalPendiente += aPagar;
+        box.innerHTML = `<button type="button" style="padding:6px 12px;font-size:12px;font-weight:800;border-radius:8px;border:1.5px solid var(--gold-dim);background:var(--gold-bg);color:var(--gold);font-family:inherit;cursor:pointer">Marcar pagado</button>`;
+        box.querySelector('button').onclick = ev => { ev.stopPropagation(); togglePago(mes, emp, aPagar, true); };
+      }
+      right.appendChild(box);
+    }
     container.appendChild(row);
   });
 
@@ -1300,6 +1470,13 @@ async function renderResumen() {
   `;
   container.appendChild(totalRow);
 
+  if (isAdmin && pagos !== null) {
+    const est = document.createElement('div');
+    est.style.cssText = 'font-size:12px;text-align:center;margin-top:8px;font-weight:700';
+    est.innerHTML = `<span style="color:var(--green)">Pagado: ${fmtEur(totalPagado)}€</span> · <span style="color:var(--muted)">Pendiente: ${fmtEur(totalPendiente)}€</span>`;
+    container.appendChild(est);
+  }
+
   // Turnos registrados info
   const info = document.createElement('div');
   info.style.cssText = 'font-size:11px;color:var(--muted);text-align:center;margin-top:10px';
@@ -1307,7 +1484,7 @@ async function renderResumen() {
   container.appendChild(info);
 
   // Botón exportar — solo admin
-  if (currentUser?.role === 'admin') {
+  if (isAdmin) {
     const btnExport = document.createElement('button');
     btnExport.style.cssText = `
       width:100%;margin-top:14px;padding:13px;border-radius:12px;
@@ -1321,18 +1498,16 @@ async function renderResumen() {
     container.appendChild(btnExport);
 
     // Botón Excel detallado — solo admin
-    if (currentUser?.role === 'admin') {
-      const btnXlsx = document.createElement('button');
-      btnXlsx.style.cssText = `
-        width:100%;padding:13px;border-radius:var(--r);border:none;
-        background:#1d6f42;color:#fff;font-family:inherit;font-size:14px;
-        font-weight:700;cursor:pointer;margin-top:8px;
-        display:flex;align-items:center;justify-content:center;gap:8px;transition:all .2s;
-      `;
-      btnXlsx.innerHTML = '📥 Descargar Excel detallado';
-      btnXlsx.onclick = () => exportarExcelDetallado(mes, delMes);
-      container.appendChild(btnXlsx);
-    }
+    const btnXlsx = document.createElement('button');
+    btnXlsx.style.cssText = `
+      width:100%;padding:13px;border-radius:var(--r);border:none;
+      background:#1d6f42;color:#fff;font-family:inherit;font-size:14px;
+      font-weight:700;cursor:pointer;margin-top:8px;
+      display:flex;align-items:center;justify-content:center;gap:8px;transition:all .2s;
+    `;
+    btnXlsx.innerHTML = '📥 Descargar Excel detallado';
+    btnXlsx.onclick = () => exportarExcelDetallado(mes, delMes);
+    container.appendChild(btnXlsx);
   }
 }
 
